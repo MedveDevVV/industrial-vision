@@ -35,3 +35,13 @@ class PPEStatus(Enum):
 class PPEAssessment:
     helmet: PPEStatus
     vest: PPEStatus
+
+@dataclass
+class SmokeFireDetection:
+    class_id: int
+    class_name: str
+    confidence: float
+    x1: int
+    y1: int
+    x2: int
+    y2: int

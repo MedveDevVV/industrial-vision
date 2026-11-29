@@ -11,6 +11,13 @@ model:
   path: "models/person/yolo11n.pt"
   confidence: 0.3
 
+smoke_fire:
+  enabled: true
+  model_path: "models/smoke_fire/best.pt"
+  confidence: 0.3
+  confirmation_frames: 3
+  confirmation_window: 5
+
 inference:
   update_interval_ms: 200
   
@@ -26,7 +33,7 @@ tracking:
   tracker: bytetrack
 
 ppe:
-  enabled: true
+  enabled: false
   model_path: "models/ppe/ppe_yolo11n_best.pt"
   confidence: 0.25
   min_person_height: 120

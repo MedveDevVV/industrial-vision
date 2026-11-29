@@ -43,7 +43,7 @@ class Detector:
         result = self.model.track(
             frame,
             conf=self.confidence,
-            classes=[0],
+            classes=[0, 2, 3, 5, 7],    # 0	person, 2 car, 3 motorcycle, 5 bus, 7 truck
             persist=True,               # сохранение состояния трека между кадрами
             tracker=str(self.tracker_config),
             verbose=False

@@ -9,6 +9,7 @@ from src.capture.fps_meter import FPSMeter
 from src.analytics.event_engine import EventEngine
 from src.analytics.ppe_assessor import PPEAssessor
 from src.analytics.ppe_event_engine import PPEEventEngine
+from src.analytics.smoke_fire_event_engine import SmokeFireEventEngine
 from src.analytics.roi import (
     normalized_polygon_to_pixels,
     is_inside_roi
@@ -16,12 +17,14 @@ from src.analytics.roi import (
 
 from src.inference.detector import Detector
 from src.inference.ppe_detector import PPEDetector
+from src.inference.smoke_fire_detector import SmokeFireDetector
 
 from src.visualization.drawing import (
     draw_detections,
     draw_metrics,
     draw_roi,
-    draw_ppe
+    draw_ppe,
+    draw_smoke_fire
 )
 
 
@@ -35,6 +38,7 @@ class Application:
         video_config = config["video"]
         model_config = config["model"]
         ppe_config = config["ppe"]
+        smoke_fire_config = config["smoke_fire"]
 
         self.video = VideoSource(
             source,
@@ -61,6 +65,15 @@ class Application:
             else:
                 self.ppe_detector = None
 
+            if smoke_fire_config["enabled"]:
+                self.smoke_fire_detector = SmokeFireDetector(
+                    model_path=smoke_fire_config["model_path"],
+                    confidence=smoke_fire_config["confidence"]
+                )
+                self.logger.info("Модель обнаружения дыма и огня успешно загружена.")
+            else:
+                self.smoke_fire_detector = None
+
         except Exception:
             self.logger.exception("Ошибка загрузки моделей")
             raise
@@ -77,6 +90,10 @@ class Application:
         self.ppe_event_engine = PPEEventEngine(
             confirmation_frames=ppe_config["confirmation_frames"]
         )
+        self.smoke_fire_event_engine = SmokeFireEventEngine(
+            confirmation_frames=smoke_fire_config["confirmation_frames"],
+            confirmation_window=smoke_fire_config["confirmation_window"]
+        )
 
         self.actual_frame = None
         self.last_processed_frame_id = -1
@@ -86,21 +103,44 @@ class Application:
     def _process_frame(self, frame):
         actual_frame = frame.copy()
 
-        # Распознаём объекты.
+        # Распознаём все объекты.
         detections = self.detector.predict(actual_frame)
+
+        # Отбираем только людей для специализированной аналитики.
+        person_detections = [
+            detection
+            for detection in detections
+            if detection.class_name == "person"
+        ]
 
         # Проверяем средства индивидуальной защиты.
         ppe_detections, ppe_assessments = self._process_ppe(
             actual_frame,
-            detections
+            person_detections
         )
 
+        # Обнаруживаем дым и огонь.
+        smoke_fire_detections = []
+
+        if self.smoke_fire_detector is not None:
+            smoke_fire_detections = self.smoke_fire_detector.detect(actual_frame)
+
+        smoke_fire_events = self.smoke_fire_event_engine.update(
+            smoke_fire_detections
+        )
+
+        for event_type in smoke_fire_events:
+            self.logger.warning(
+                f"Обнаружено задымление или возгорание: {event_type}"
+            )
+
         # Проверяем положение людей в ROI.
-        self._process_roi(actual_frame, detections)
+        self._process_roi(actual_frame, person_detections)
 
         # Отрисовываем результаты.
         draw_detections(actual_frame, detections)
         draw_ppe(actual_frame, ppe_detections, ppe_assessments)
+        draw_smoke_fire(actual_frame, smoke_fire_detections)
 
         return actual_frame
 

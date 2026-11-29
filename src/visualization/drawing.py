@@ -3,6 +3,7 @@ import numpy as np
 
 from src.inference.types import Detection
 from src.inference.types import PPEDetection, PPEAssessment, PPEStatus
+from src.inference.types import SmokeFireDetection
 
 
 def draw_detections(frame, detections: list[Detection]):
@@ -149,6 +150,46 @@ def draw_ppe(
                 or assessment.vest == PPEStatus.VIOLATION
             )
             else (0, 255, 0),
+            2
+        )
+
+    return frame
+
+def draw_smoke_fire(
+    frame,
+    detections: list[SmokeFireDetection]
+):
+    colors = {
+        "smoke": (180, 180, 180),  # Серый
+        "fire": (0, 100, 255)      # Оранжевый
+    }
+
+    for detection in detections:
+        color = colors.get(
+            detection.class_name.lower(),
+            (255, 255, 255)
+        )
+
+        cv2.rectangle(
+            frame,
+            (detection.x1, detection.y1),
+            (detection.x2, detection.y2),
+            color,
+            2
+        )
+
+        label = (
+            f"{detection.class_name}: "
+            f"{detection.confidence:.2f}"
+        )
+
+        cv2.putText(
+            frame,
+            label,
+            (detection.x1, max(20, detection.y1 - 5)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.6,
+            color,
             2
         )
 
