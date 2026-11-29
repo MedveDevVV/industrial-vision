@@ -1,6 +1,8 @@
 from dataclasses import dataclass
 from enum import Enum
 
+import numpy as np
+
 
 @dataclass
 class Detection:
@@ -45,3 +47,13 @@ class SmokeFireDetection:
     y1: int
     x2: int
     y2: int
+
+@dataclass
+class SpillDetection:
+    x1: int
+    y1: int
+    x2: int
+    y2: int
+    area: float
+    confidence: float
+    contour: np.ndarray

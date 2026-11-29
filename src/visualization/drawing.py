@@ -4,6 +4,7 @@ import numpy as np
 from src.inference.types import Detection
 from src.inference.types import PPEDetection, PPEAssessment, PPEStatus
 from src.inference.types import SmokeFireDetection
+from src.inference.types import SpillDetection
 
 
 def draw_detections(frame, detections: list[Detection]):
@@ -189,6 +190,62 @@ def draw_smoke_fire(
             (detection.x1, max(20, detection.y1 - 5)),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.6,
+            color,
+            2
+        )
+
+    return frame
+
+def draw_spills(
+    frame,
+    detections: list[SpillDetection]
+):
+    if not detections:
+        return frame
+
+    overlay = frame.copy()
+    color = (255, 160, 0)  # Голубовато-синий (BGR)
+
+    for detection in detections:
+        cv2.drawContours(
+            overlay,
+            [detection.contour],
+            contourIdx=-1,
+            color=color,
+            thickness=cv2.FILLED
+        )
+
+    # Полупрозрачная заливка области разлива.
+    cv2.addWeighted(overlay, 0.35, frame, 0.65, 0, frame)
+
+    for detection in detections:
+        cv2.drawContours(
+            frame,
+            [detection.contour],
+            contourIdx=-1,
+            color=color,
+            thickness=2
+        )
+
+        cv2.rectangle(
+            frame,
+            (detection.x1, detection.y1),
+            (detection.x2, detection.y2),
+            color,
+            1
+        )
+
+        label = (
+            f"spill: {detection.confidence:.2f} "
+            f"({int(detection.area)} px)"
+        )
+
+        cv2.putText(
+            frame,
+            label,
+            (detection.x1, max(20, detection.y1 - 5)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.55,
             color,
             2
         )

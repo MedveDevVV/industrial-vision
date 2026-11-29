@@ -38,3 +38,16 @@ ppe:
   confidence: 0.25
   min_person_height: 120
   confirmation_frames: 3
+
+spill:
+  enabled: true
+  hsv_ranges:
+    - lower: [0, 80, 40]
+      upper: [10, 255, 255]
+    - lower: [165, 80, 40]
+      upper: [179, 255, 255]
+  min_area: 2000
+  kernel_size: 5
+  use_roi: false
+  confirmation_frames: 3
+  confirmation_window: 5

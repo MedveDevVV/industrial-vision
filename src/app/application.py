@@ -12,6 +12,7 @@ from src.analytics.roi_event_engine import ROIEventEngine
 from src.analytics.ppe_assessor import PPEAssessor
 from src.analytics.ppe_event_engine import PPEEventEngine
 from src.analytics.smoke_fire_event_engine import SmokeFireEventEngine
+from src.analytics.spill_event_engine import SpillEventEngine
 from src.analytics.roi import (
     normalized_polygon_to_pixels,
     is_inside_roi
@@ -24,13 +25,15 @@ from src.events.evidence import save_evidence
 from src.inference.detector import Detector
 from src.inference.ppe_detector import PPEDetector
 from src.inference.smoke_fire_detector import SmokeFireDetector
+from src.inference.spill_detector import SpillDetector
 
 from src.visualization.drawing import (
     draw_detections,
     draw_metrics,
     draw_roi,
     draw_ppe,
-    draw_smoke_fire
+    draw_smoke_fire,
+    draw_spills
 )
 
 
@@ -51,6 +54,7 @@ class Application:
         model_config = config["model"]
         ppe_config = config["ppe"]
         smoke_fire_config = config["smoke_fire"]
+        spill_config = config.get("spill", {})
 
         self.video = VideoSource(
             source,
@@ -88,6 +92,19 @@ class Application:
             else:
                 self.smoke_fire_detector = None
 
+            if spill_config.get("enabled", False):
+                self.spill_detector = SpillDetector(
+                    hsv_ranges=spill_config["hsv_ranges"],
+                    min_area=spill_config["min_area"],
+                    kernel_size=spill_config["kernel_size"],
+                    use_roi=spill_config.get("use_roi", False)
+                )
+                self.logger.info(
+                    "Детектор разливов (OpenCV HSV) инициализирован."
+                )
+            else:
+                self.spill_detector = None
+
         except Exception:
             self.logger.exception("Ошибка загрузки моделей")
             raise
@@ -113,6 +130,11 @@ class Application:
         self.smoke_fire_event_engine = SmokeFireEventEngine(
             confirmation_frames=smoke_fire_config["confirmation_frames"],
             confirmation_window=smoke_fire_config["confirmation_window"]
+        )
+
+        self.spill_event_engine = SpillEventEngine(
+            confirmation_frames=spill_config.get("confirmation_frames", 3),
+            confirmation_window=spill_config.get("confirmation_window", 5)
         )
 
         # Общий движок регистрирует подтверждённые события.
@@ -165,6 +187,9 @@ class Application:
 
         # Проверяем положение людей в ROI.
         self._process_roi(actual_frame, person_detections)
+
+        # Обнаруживаем разливы и при подтверждении формируем событие.
+        self._process_spills(actual_frame)
 
         # Отрисовываем результаты.
         draw_detections(actual_frame, detections)
@@ -325,6 +350,54 @@ class Application:
             )
 
         self._register_events(candidates, frame)
+
+    def _process_spills(self, frame):
+        if self.spill_detector is None:
+            return
+
+        roi_config = self.config.get("roi", {})
+        roi_polygon = None
+
+        if roi_config.get("enabled", False) and roi_config.get("points"):
+            height, width = frame.shape[:2]
+            roi_polygon = normalized_polygon_to_pixels(
+                roi_config["points"],
+                width,
+                height
+            )
+
+        spill_detections = self.spill_detector.detect(
+            frame,
+            roi_polygon=roi_polygon
+        )
+
+        # Отрисовываем маску и контур до сохранения evidence,
+        # чтобы результат был виден на snapshot.jpg.
+        draw_spills(frame, spill_detections)
+
+        spill_confirmed = self.spill_event_engine.update(spill_detections)
+
+        if not spill_confirmed or not spill_detections:
+            return
+
+        largest_spill = max(
+            spill_detections,
+            key=lambda item: item.area
+        )
+
+        candidate = EventCandidate(
+            event_type=EventType.SPILL_DETECTED.value,
+            confidence=largest_spill.confidence,
+            track_id=None,
+            coordinates={
+                "x1": largest_spill.x1,
+                "y1": largest_spill.y1,
+                "x2": largest_spill.x2,
+                "y2": largest_spill.y2
+            }
+        )
+
+        self._register_events([candidate], frame)
 
     def _register_events(self, candidates, frame):
         events = self.events_engine.update(candidates)
