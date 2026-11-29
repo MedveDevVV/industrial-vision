@@ -17,6 +17,7 @@ smoke_fire:
   confidence: 0.3
   confirmation_frames: 3
   confirmation_window: 5
+  frame_step: 5
 
 inference:
   update_interval_ms: 200
@@ -36,6 +37,7 @@ ppe:
   enabled: true
   model_path: "models/ppe/ppe_yolo11n_best.pt"
   confidence: 0.25
+  imgsz: 320
   min_person_height: 120
   confirmation_frames: 3
 
@@ -51,3 +53,8 @@ spill:
   use_roi: false
   confirmation_frames: 3
   confirmation_window: 5
+
+api:
+  enabled: false
+  host: "0.0.0.0"
+  port: 8000

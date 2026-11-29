@@ -20,6 +20,7 @@ class CaptureWorker:
 
         self.fps_meter = FPSMeter()
         self.capture_fps = 0.0
+        self.last_capture_ms = 0.0
 
         self.finished = False
         self.error = None
@@ -41,7 +42,9 @@ class CaptureWorker:
             next_frame_time = time.perf_counter()
 
             while not self.stop_event.is_set():
+                t_capture = time.perf_counter()
                 frame = self.video.read()
+                self.last_capture_ms = (time.perf_counter() - t_capture) * 1000.0
 
                 if frame is None:
                     print("Воспроизведение видео завершено.")

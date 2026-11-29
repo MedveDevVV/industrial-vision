@@ -26,6 +26,7 @@ from src.inference.detector import Detector
 from src.inference.ppe_detector import PPEDetector
 from src.inference.smoke_fire_detector import SmokeFireDetector
 from src.inference.spill_detector import SpillDetector
+from src.monitoring.metrics import LatencyTracker, SystemMonitor
 
 from src.visualization.drawing import (
     draw_detections,
@@ -35,6 +36,14 @@ from src.visualization.drawing import (
     draw_smoke_fire,
     draw_spills
 )
+
+import threading
+from dataclasses import asdict
+
+import uvicorn
+
+from src.api.app import create_app
+from src.api.state import RuntimeState
 
 
 class Application:
@@ -56,6 +65,9 @@ class Application:
         smoke_fire_config = config["smoke_fire"]
         spill_config = config.get("spill", {})
 
+        api_config = config.get("api", {})
+        self.runtime_state = RuntimeState(camera_id="cam_01")
+
         self.video = VideoSource(
             source,
             reconnect_sec=video_config["reconnect_sec"],
@@ -75,7 +87,8 @@ class Application:
             if ppe_config["enabled"]:
                 self.ppe_detector = PPEDetector(
                     model_path=ppe_config["model_path"],
-                    confidence=ppe_config["confidence"]
+                    confidence=ppe_config["confidence"],
+                    imgsz=ppe_config.get("imgsz", 320)
                 )
                 self.logger.info("PPE-модель успешно загружена.")
             else:
@@ -105,11 +118,17 @@ class Application:
             else:
                 self.spill_detector = None
 
+            self.runtime_state.update_status(model_loaded=True)
+
         except Exception:
             self.logger.exception("Ошибка загрузки моделей")
             raise
 
         self.fps_meter = FPSMeter()
+        self.latency_tracker = LatencyTracker()
+        self.system_monitor = SystemMonitor()
+        self.next_monitoring_time = 0.0
+        self.monitoring_interval = 5.0
 
         self.capture_worker = CaptureWorker(
             self.video,
@@ -131,6 +150,12 @@ class Application:
             confirmation_frames=smoke_fire_config["confirmation_frames"],
             confirmation_window=smoke_fire_config["confirmation_window"]
         )
+        self.smoke_fire_frame_step = max(
+            1,
+            int(smoke_fire_config.get("frame_step", 1))
+        )
+        self.processed_frame_count = 0
+        self.last_smoke_fire_detections = []
 
         self.spill_event_engine = SpillEventEngine(
             confirmation_frames=spill_config.get("confirmation_frames", 3),
@@ -148,53 +173,110 @@ class Application:
         self.next_update_time = 0.0
         self.pipeline_fps = 0.0
 
-    def _process_frame(self, frame):
-        actual_frame = frame.copy()
+        self.runtime_state.set_callbacks(
+            on_update_thresholds=self._update_thresholds,
+            on_update_zones=self._update_zones
+        )
 
-        # Распознаём все объекты.
+        self.api_server = None
+        self.api_thread = None
+
+        if api_config.get("enabled", True):
+            api_app = create_app(self.runtime_state)
+            uvicorn_config = uvicorn.Config(
+                api_app,
+                host=api_config.get("host", "0.0.0.0"),
+                port=int(api_config.get("port", 8000)),
+                log_level="warning"
+            )
+            self.api_server = uvicorn.Server(uvicorn_config)
+            self.api_thread = threading.Thread(
+                target=self.api_server.run,
+                name="api-server",
+                daemon=True
+            )
+
+    def _process_frame(self, frame):
+        t_total = time.perf_counter()
+        self.processed_frame_count += 1
+        run_smoke_fire = (
+                self.smoke_fire_detector is not None
+                and self.processed_frame_count % self.smoke_fire_frame_step == 0
+        )
+        self.latency_tracker.record(
+            "capture",
+            self.capture_worker.last_capture_ms
+        )
+
+        # 1. Preprocess
+        t0 = time.perf_counter()
+        actual_frame = frame.copy()
+        self.latency_tracker.record(
+            "preprocess",
+            (time.perf_counter() - t0) * 1000.0
+        )
+
+        # 2. Inference (YOLO люди/транспорт, PPE, дым/огонь, OpenCV разливы)
+        t0 = time.perf_counter()
         detections = self.detector.predict(actual_frame)
 
-        # Отбираем людей для специализированной аналитики.
         person_detections = [
             detection
             for detection in detections
             if detection.class_name == "person"
         ]
 
-        # Проверяем средства индивидуальной защиты.
         ppe_detections, ppe_assessments = self._process_ppe(
             actual_frame,
             person_detections
         )
 
-        # Обнаруживаем дым и огонь.
         smoke_fire_detections = []
-
-        if self.smoke_fire_detector is not None:
-            smoke_fire_detections = self.smoke_fire_detector.detect(
+        if run_smoke_fire:
+            self.last_smoke_fire_detections = self.smoke_fire_detector.detect(
                 actual_frame
             )
 
-        smoke_fire_events = self.smoke_fire_event_engine.update(
-            smoke_fire_detections
-        )
+        smoke_fire_detections = self.last_smoke_fire_detections
 
-        self._process_smoke_fire_events(
-            smoke_fire_events,
-            smoke_fire_detections,
-            actual_frame
-        )
-
-        # Проверяем положение людей в ROI.
-        self._process_roi(actual_frame, person_detections)
-
-        # Обнаруживаем разливы и при подтверждении формируем событие.
         self._process_spills(actual_frame)
+        self.latency_tracker.record(
+            "inference",
+            (time.perf_counter() - t0) * 1000.0
+        )
 
-        # Отрисовываем результаты.
+        # 3. Events (подтверждение дыма/огня и проверка ROI)
+        t0 = time.perf_counter()
+        if run_smoke_fire:
+            smoke_fire_events = self.smoke_fire_event_engine.update(
+                smoke_fire_detections
+            )
+            self._process_smoke_fire_events(
+                smoke_fire_events,
+                smoke_fire_detections,
+                actual_frame
+            )
+
+        self._process_roi(actual_frame, person_detections)
+        self.latency_tracker.record(
+            "events",
+            (time.perf_counter() - t0) * 1000.0
+        )
+
+        # 4. Postprocess (отрисовка результатов на кадре)
+        t0 = time.perf_counter()
         draw_detections(actual_frame, detections)
         draw_ppe(actual_frame, ppe_detections, ppe_assessments)
         draw_smoke_fire(actual_frame, smoke_fire_detections)
+        self.latency_tracker.record(
+            "postprocess",
+            (time.perf_counter() - t0) * 1000.0
+        )
+
+        self.latency_tracker.record(
+            "total",
+            (time.perf_counter() - t_total) * 1000.0
+        )
 
         return actual_frame
 
@@ -405,6 +487,8 @@ class Application:
         for event in events:
             save_evidence(event, frame)
 
+            self.runtime_state.add_event(asdict(event))
+
             self.ai_logger.warning(
                 "Зарегистрировано событие: %s, confidence=%.2f, track_id=%s",
                 event.event_type,
@@ -414,6 +498,10 @@ class Application:
 
     def run(self):
         try:
+            if self.api_thread is not None:
+                self.api_thread.start()
+                self.logger.info("REST API запущен.")
+
             self.capture_worker.start()
 
             while True:
@@ -436,6 +524,35 @@ class Application:
 
                     self.pipeline_fps = self.fps_meter.tick_display()
 
+                    self.runtime_state.update_status(
+                        camera_status="connected",
+                        capture_fps=self.capture_worker.capture_fps,
+                        pipeline_fps=self.pipeline_fps
+                    )
+
+                    if current_time >= self.next_monitoring_time:
+                        metrics = self.system_monitor.collect()
+                        temp_str = (
+                            f"{metrics['temperature_c']}°C"
+                            if metrics["temperature_c"] is not None
+                            else "N/A"
+                        )
+                        self.monitoring_logger.info(
+                            "FPS=%.1f (capture=%.1f) | CPU=%.1f%% | "
+                            "RAM=%.1f%% (%.2f/%.2f GB) | Disk=%.1f%% | Temp=%s",
+                            self.pipeline_fps,
+                            self.capture_worker.capture_fps,
+                            metrics["cpu_percent"],
+                            metrics["ram_percent"],
+                            metrics["ram_used_gb"],
+                            metrics["ram_total_gb"],
+                            metrics["disk_percent"],
+                            temp_str
+                        )
+                        self.next_monitoring_time = (
+                                current_time + self.monitoring_interval
+                        )
+
                 # Отображаем последний обработанный кадр.
                 if self.actual_frame is not None:
                     display_frame = self.actual_frame.copy()
@@ -454,6 +571,7 @@ class Application:
                         "Ошибка видеозахвата: %s",
                         self.capture_worker.error
                     )
+                    self.runtime_state.update_status(camera_status="error")
                     break
 
                 # Проверяем завершение видеопотока.
@@ -472,4 +590,54 @@ class Application:
             self.capture_worker.join()
 
             cv2.destroyAllWindows()
+            if self.api_server is not None:
+                self.api_server.should_exit = True
+            if self.api_thread is not None and self.api_thread.is_alive():
+                self.api_thread.join(timeout=2.0)
+
+            report = self.latency_tracker.format_table()
+            self.monitoring_logger.info("\n%s", report)
+            self.logger.info("\n%s", report)
+
             self.logger.info("Видеозахват остановлен.")
+
+    def _update_thresholds(self, payload: dict[str, float]) -> dict[str, float]:
+        updated = {}
+
+        if "person_confidence" in payload:
+            self.detector.confidence = payload["person_confidence"]
+            updated["person_confidence"] = self.detector.confidence
+
+        if "ppe_confidence" in payload and self.ppe_detector is not None:
+            self.ppe_detector.confidence = payload["ppe_confidence"]
+            updated["ppe_confidence"] = self.ppe_detector.confidence
+
+        if (
+                "smoke_fire_confidence" in payload
+                and self.smoke_fire_detector is not None
+        ):
+            self.smoke_fire_detector.confidence = payload["smoke_fire_confidence"]
+            updated["smoke_fire_confidence"] = self.smoke_fire_detector.confidence
+
+        self.logger.info("Обновлены пороги через API: %s", updated)
+        return updated
+
+    def _update_zones(
+            self,
+            enabled: bool | None,
+            points: list[list[float]] | None
+    ) -> dict:
+        roi_config = self.config.setdefault("roi", {})
+
+        if enabled is not None:
+            roi_config["enabled"] = enabled
+
+        if points is not None:
+            roi_config["points"] = points
+
+        result = {
+            "enabled": roi_config.get("enabled", False),
+            "points": roi_config.get("points", [])
+        }
+        self.logger.info("Обновлена зона ROI через API: %s", result)
+        return result

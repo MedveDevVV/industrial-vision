@@ -7,9 +7,10 @@ from src.inference.types import Detection, PPEDetection
 
 class PPEDetector:
     def __init__(
-        self,
-        model_path: str,
-        confidence: float = 0.25
+            self,
+            model_path: str,
+            confidence: float = 0.25,
+            imgsz: int = 320
     ):
         project_root = Path(__file__).resolve().parents[2]
 
@@ -24,6 +25,7 @@ class PPEDetector:
 
         self.model = YOLO(str(model_file))
         self.confidence = confidence
+        self.imgsz = imgsz
 
     def detect(
         self,
@@ -46,6 +48,7 @@ class PPEDetector:
         result = self.model.predict(
             person_crop,
             conf=self.confidence,
+            imgsz=self.imgsz,
             verbose=False
         )[0]
 
