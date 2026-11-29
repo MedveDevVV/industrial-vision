@@ -13,3 +13,5 @@ htmlcov/
 *.pth
 *.weights
 *.log
+*.json
+*.jpg

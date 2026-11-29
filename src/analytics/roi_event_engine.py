@@ -2,7 +2,7 @@
 from src.inference.types import Detection
 
 
-class EventEngine:
+class ROIEventEngine:
     def __init__(self, confirmation_frames: int = 3):
         self.confirmation_frames = confirmation_frames
         self.frame_counts: dict[int, int] = {}
@@ -36,7 +36,7 @@ class EventEngine:
                 events.append(track_id)
                 self.active_tracks.add(track_id)
 
-        # Сбрасываем подтверждение для пропавших с текущего кадра треков.
+        # Сбрасываем подтверждение для пропавших треков.
         missing_tracks = set(self.frame_counts) - observed_tracks
 
         for track_id in missing_tracks:

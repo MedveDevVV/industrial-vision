@@ -1,12 +1,14 @@
+
 import cv2
 import time
+import logging
 
 from src.capture.video_capture import VideoSource
 from src.capture.frame_buffer import FrameBuffer
 from src.capture.capture_worker import CaptureWorker
 from src.capture.fps_meter import FPSMeter
 
-from src.analytics.event_engine import EventEngine
+from src.analytics.roi_event_engine import ROIEventEngine
 from src.analytics.ppe_assessor import PPEAssessor
 from src.analytics.ppe_event_engine import PPEEventEngine
 from src.analytics.smoke_fire_event_engine import SmokeFireEventEngine
@@ -14,6 +16,10 @@ from src.analytics.roi import (
     normalized_polygon_to_pixels,
     is_inside_roi
 )
+
+from src.events.event import EventType
+from src.events.event_engine import EventEngine, EventCandidate
+from src.events.evidence import save_evidence
 
 from src.inference.detector import Detector
 from src.inference.ppe_detector import PPEDetector
@@ -34,6 +40,12 @@ class Application:
         self.source = source
         self.update_interval = update_interval / 1000.0
         self.logger = logger
+
+        self.ai_logger = logging.getLogger("industrial_vision.ai_events")
+        self.camera_logger = logging.getLogger("industrial_vision.camera")
+        self.monitoring_logger = logging.getLogger(
+            "industrial_vision.monitoring"
+        )
 
         video_config = config["video"]
         model_config = config["model"]
@@ -70,7 +82,9 @@ class Application:
                     model_path=smoke_fire_config["model_path"],
                     confidence=smoke_fire_config["confidence"]
                 )
-                self.logger.info("Модель обнаружения дыма и огня успешно загружена.")
+                self.logger.info(
+                    "Модель обнаружения дыма и огня успешно загружена."
+                )
             else:
                 self.smoke_fire_detector = None
 
@@ -79,20 +93,32 @@ class Application:
             raise
 
         self.fps_meter = FPSMeter()
+
         self.capture_worker = CaptureWorker(
             self.video,
             self.frame_buffer
         )
 
-        self.event_engine = EventEngine(confirmation_frames=7)
+        # Аналитические движки подтверждают события.
+        self.roi_event_engine = ROIEventEngine(
+            confirmation_frames=7
+        )
+
         self.ppe_assessor = PPEAssessor()
 
         self.ppe_event_engine = PPEEventEngine(
             confirmation_frames=ppe_config["confirmation_frames"]
         )
+
         self.smoke_fire_event_engine = SmokeFireEventEngine(
             confirmation_frames=smoke_fire_config["confirmation_frames"],
             confirmation_window=smoke_fire_config["confirmation_window"]
+        )
+
+        # Общий движок регистрирует подтверждённые события.
+        self.events_engine = EventEngine(
+            camera_id="cam_01",
+            cooldown_seconds=30
         )
 
         self.actual_frame = None
@@ -106,7 +132,7 @@ class Application:
         # Распознаём все объекты.
         detections = self.detector.predict(actual_frame)
 
-        # Отбираем только людей для специализированной аналитики.
+        # Отбираем людей для специализированной аналитики.
         person_detections = [
             detection
             for detection in detections
@@ -123,16 +149,19 @@ class Application:
         smoke_fire_detections = []
 
         if self.smoke_fire_detector is not None:
-            smoke_fire_detections = self.smoke_fire_detector.detect(actual_frame)
+            smoke_fire_detections = self.smoke_fire_detector.detect(
+                actual_frame
+            )
 
         smoke_fire_events = self.smoke_fire_event_engine.update(
             smoke_fire_detections
         )
 
-        for event_type in smoke_fire_events:
-            self.logger.warning(
-                f"Обнаружено задымление или возгорание: {event_type}"
-            )
+        self._process_smoke_fire_events(
+            smoke_fire_events,
+            smoke_fire_detections,
+            actual_frame
+        )
 
         # Проверяем положение людей в ROI.
         self._process_roi(actual_frame, person_detections)
@@ -170,12 +199,77 @@ class Application:
             ppe_assessments
         )
 
+        candidates = []
+
         for track_id, event_type in ppe_events:
-            self.logger.warning(
-                f"Нарушение СИЗ: {event_type}, Track ID: {track_id}"
+            person = next(
+                (
+                    detection
+                    for detection in detections
+                    if detection.track_id == track_id
+                ),
+                None
             )
 
+            if person is None:
+                continue
+
+            candidates.append(
+                EventCandidate(
+                    event_type=event_type,
+                    confidence=person.confidence,
+                    track_id=track_id,
+                    coordinates={
+                        "x1": person.x1,
+                        "y1": person.y1,
+                        "x2": person.x2,
+                        "y2": person.y2
+                    }
+                )
+            )
+
+        self._register_events(candidates, frame)
+
         return ppe_detections, ppe_assessments
+
+    def _process_smoke_fire_events(self, events, detections, frame):
+        candidates = []
+
+        event_types = {
+            "smoke": EventType.SMOKE_DETECTED.value,
+            "fire": EventType.FIRE_DETECTED.value
+        }
+
+        for class_name in events:
+            matching = [
+                detection
+                for detection in detections
+                if detection.class_name.lower() == class_name
+            ]
+
+            if not matching:
+                continue
+
+            detection = max(
+                matching,
+                key=lambda item: item.confidence
+            )
+
+            candidates.append(
+                EventCandidate(
+                    event_type=event_types[class_name],
+                    confidence=detection.confidence,
+                    track_id=None,
+                    coordinates={
+                        "x1": detection.x1,
+                        "y1": detection.y1,
+                        "x2": detection.x2,
+                        "y2": detection.y2
+                    }
+                )
+            )
+
+        self._register_events(candidates, frame)
 
     def _process_roi(self, frame, detections):
         roi_config = self.config.get("roi", {})
@@ -199,17 +293,53 @@ class Application:
 
         draw_roi(frame, roi_polygon)
 
-        events = self.event_engine.update(detections)
+        roi_events = self.roi_event_engine.update(detections)
 
-        for track_id in events:
-            self.logger.warning(
-                f"Нарушение: человек с Track ID {track_id} "
-                f"находится в запретной зоне."
+        candidates = []
+
+        for track_id in roi_events:
+            person = next(
+                (
+                    detection
+                    for detection in detections
+                    if detection.track_id == track_id
+                ),
+                None
+            )
+
+            if person is None:
+                continue
+
+            candidates.append(
+                EventCandidate(
+                    event_type=EventType.PERSON_IN_RESTRICTED_ZONE.value,
+                    confidence=person.confidence,
+                    track_id=track_id,
+                    coordinates={
+                        "x1": person.x1,
+                        "y1": person.y1,
+                        "x2": person.x2,
+                        "y2": person.y2
+                    }
+                )
+            )
+
+        self._register_events(candidates, frame)
+
+    def _register_events(self, candidates, frame):
+        events = self.events_engine.update(candidates)
+
+        for event in events:
+            save_evidence(event, frame)
+
+            self.ai_logger.warning(
+                "Зарегистрировано событие: %s, confidence=%.2f, track_id=%s",
+                event.event_type,
+                event.confidence,
+                event.track_id
             )
 
     def run(self):
-        roi_config = self.config.get("roi", {})
-
         try:
             self.capture_worker.start()
 
@@ -219,41 +349,46 @@ class Application:
 
                 # Проверяем, можно ли обработать новый кадр.
                 if (
-                        frame is not None  # Кадр успешно получен из буфера.
-                        and frame_id != self.last_processed_frame_id  # Этот кадр ещё не обрабатывался.
-                        and current_time >= self.next_update_time  # Наступило время следующей обработки.
+                    frame is not None
+                    and frame_id != self.last_processed_frame_id
+                    and current_time >= self.next_update_time
                 ):
-                    # Запускаем полный цикл обработки кадра:
-                    # распознавание объектов, анализ СИЗ, проверку ROI и отрисовку результатов.
                     self.actual_frame = self._process_frame(frame)
 
-                    # Запоминаем ID обработанного кадра, чтобы не обрабатывать его повторно.
                     self.last_processed_frame_id = frame_id
 
-                    # Назначаем время следующей обработки с учётом заданного интервала.
-                    self.next_update_time = current_time + self.update_interval
+                    self.next_update_time = (
+                        current_time + self.update_interval
+                    )
 
-                    # Обновляем FPS конвейера — количество обработанных кадров в секунду.
                     self.pipeline_fps = self.fps_meter.tick_display()
 
                 # Отображаем последний обработанный кадр.
                 if self.actual_frame is not None:
                     display_frame = self.actual_frame.copy()
 
-                    draw_metrics(display_frame, self.capture_worker.capture_fps, self.pipeline_fps)
+                    draw_metrics(
+                        display_frame,
+                        self.capture_worker.capture_fps,
+                        self.pipeline_fps
+                    )
 
                     cv2.imshow("Industrial Vision", display_frame)
 
                 # Проверяем ошибки захвата.
                 if self.capture_worker.error is not None:
-                    self.logger.error(
-                        f"Ошибка видеозахвата: {self.capture_worker.error}"
+                    self.camera_logger.error(
+                        "Ошибка видеозахвата: %s",
+                        self.capture_worker.error
                     )
                     break
 
                 # Проверяем завершение видеопотока.
                 if self.capture_worker.finished:
-                    if frame is None or frame_id == self.last_processed_frame_id:
+                    if (
+                        frame is None
+                        or frame_id == self.last_processed_frame_id
+                    ):
                         break
 
                 if cv2.waitKey(1) & 0xFF == ord("q"):

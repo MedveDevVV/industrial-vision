@@ -33,7 +33,7 @@ tracking:
   tracker: bytetrack
 
 ppe:
-  enabled: false
+  enabled: true
   model_path: "models/ppe/ppe_yolo11n_best.pt"
   confidence: 0.25
   min_person_height: 120
