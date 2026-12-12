@@ -9,7 +9,6 @@ __pycache__/
 .coverage
 htmlcov/
 *.log
-*.onnx
 *.pth
 *.weights
 *.log

@@ -27,6 +27,7 @@ from src.inference.ppe_detector import PPEDetector
 from src.inference.smoke_fire_detector import SmokeFireDetector
 from src.inference.spill_detector import SpillDetector
 from src.monitoring.metrics import LatencyTracker, SystemMonitor
+from src.utils.model_resolver import resolve_model_path
 
 from src.visualization.drawing import (
     draw_detections,
@@ -77,8 +78,10 @@ class Application:
         self.frame_buffer = FrameBuffer()
 
         try:
+            backend = config.get("runtime", {}).get("backend", "auto")
+
             self.detector = Detector(
-                model_path=model_config["path"],
+                model_path=resolve_model_path(model_config["path"], backend),
                 confidence=model_config["confidence"],
                 tracker_type=config["tracking"]["tracker"]
             )
@@ -86,7 +89,7 @@ class Application:
 
             if ppe_config["enabled"]:
                 self.ppe_detector = PPEDetector(
-                    model_path=ppe_config["model_path"],
+                    model_path=resolve_model_path(ppe_config["model_path"], backend),
                     confidence=ppe_config["confidence"],
                     imgsz=ppe_config.get("imgsz", 320)
                 )
@@ -96,7 +99,7 @@ class Application:
 
             if smoke_fire_config["enabled"]:
                 self.smoke_fire_detector = SmokeFireDetector(
-                    model_path=smoke_fire_config["model_path"],
+                    model_path=resolve_model_path(smoke_fire_config["model_path"], backend),
                     confidence=smoke_fire_config["confidence"]
                 )
                 self.logger.info(

@@ -2,6 +2,9 @@ app:
   name: "Industrial Vision"
   log_level: "INFO"
 
+runtime:
+  backend: "auto"   # auto | pt | onnx
+
 video:
   source: 0
   reconnect_sec: 2.0
@@ -55,6 +58,6 @@ spill:
   confirmation_window: 5
 
 api:
-  enabled: false
+  enabled: true
   host: "0.0.0.0"
   port: 8000
