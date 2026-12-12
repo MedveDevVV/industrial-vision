@@ -2,30 +2,33 @@ import logging
 import platform
 from pathlib import Path
 
+from src.inference.npu_detector import find_npu_library
+
 logger = logging.getLogger("industrial_vision")
 
 
 def resolve_model_path(model_path: str, backend: str = "auto") -> str:
-    """Выбирает .pt на x86_64 и .onnx на RISC-V/ARM в режиме auto."""
     project_root = Path(__file__).resolve().parents[2]
-    path = Path(model_path)
-    full_path = path if path.is_absolute() else project_root / path
+    full_path = Path(model_path)
+    if not full_path.is_absolute():
+        full_path = project_root / full_path
 
     arch = platform.machine().lower()
-    if backend == "auto":
-        use_onnx = arch not in ("x86_64", "amd64")
-    else:
-        use_onnx = backend.lower() == "onnx"
+    is_riscv = arch in ("riscv64", "riscv")
 
-    if use_onnx:
+    if backend in ("auto", "npu") and is_riscv:
+        bm_path = full_path.with_suffix(".bm")
+        if bm_path.exists() and find_npu_library() is not None:
+            resolved = str(bm_path)
+            logger.info(f"Выбрана NPU-модель (arch={arch}, backend={backend}): {resolved}")
+            return resolved
+
+    if backend == "onnx" or (backend == "auto" and is_riscv):
         onnx_full_path = full_path.with_suffix(".onnx")
         if onnx_full_path.exists():
             resolved = str(onnx_full_path)
             logger.info(f"Выбрана ONNX-модель (arch={arch}, backend={backend}): {resolved}")
             return resolved
-        logger.warning(
-            f"ONNX-файл не найден ({onnx_full_path}), используется исходный путь: {full_path}"
-        )
 
     resolved = str(full_path)
     logger.info(f"Выбрана модель (arch={arch}, backend={backend}): {resolved}")

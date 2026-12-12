@@ -23,7 +23,14 @@ class PPEDetector:
                 f"PPE-модель не найдена: {model_file}"
             )
 
-        self.model = YOLO(str(model_file))
+        if model_file.suffix == ".bm":
+            from src.inference.npu_detector import NPUYoloRunner
+            self.npu_runner = NPUYoloRunner(str(model_file), confidence=confidence)
+            self.model = None
+        else:
+            self.npu_runner = None
+            self.model = YOLO(str(model_file))
+
         self.confidence = confidence
         self.imgsz = imgsz
 
@@ -32,7 +39,6 @@ class PPEDetector:
         frame,
         person: Detection
     ) -> list[PPEDetection]:
-
         height, width = frame.shape[:2]
 
         x1 = max(0, person.x1)
@@ -44,6 +50,22 @@ class PPEDetector:
             return []
 
         person_crop = frame[y1:y2, x1:x2]
+
+        if self.npu_runner is not None:
+            raw = self.npu_runner.predict(person_crop, conf=self.confidence)
+            return [
+                PPEDetection(
+                    class_id=d["class_id"],
+                    class_name=d["class_name"],
+                    confidence=d["confidence"],
+                    x1=d["x1"] + x1,
+                    y1=d["y1"] + y1,
+                    x2=d["x2"] + x1,
+                    y2=d["y2"] + y1,
+                    person_track_id=person.track_id,
+                )
+                for d in raw
+            ]
 
         result = self.model.predict(
             person_crop,
@@ -58,22 +80,19 @@ class PPEDetector:
             class_id = int(box.cls.item())
             confidence = float(box.conf.item())
 
-            crop_x1, crop_y1, crop_x2, crop_y2 = map(
-                int,
-                box.xyxy[0].tolist()
-            )
+            crop_x1, crop_y1, crop_x2, crop_y2 = map(int, box.xyxy[0].tolist())
 
-            detection = PPEDetection(
-                class_id=class_id,
-                class_name=str(result.names[class_id]),
-                confidence=confidence,
-                x1=crop_x1 + x1,
-                y1=crop_y1 + y1,
-                x2=crop_x2 + x1,
-                y2=crop_y2 + y1,
-                person_track_id=person.track_id
+            detections.append(
+                PPEDetection(
+                    class_id=class_id,
+                    class_name=str(result.names[class_id]),
+                    confidence=confidence,
+                    x1=crop_x1 + x1,
+                    y1=crop_y1 + y1,
+                    x2=crop_x2 + x1,
+                    y2=crop_y2 + y1,
+                    person_track_id=person.track_id
+                )
             )
-
-            detections.append(detection)
 
         return detections
