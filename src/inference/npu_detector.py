@@ -80,13 +80,63 @@ class SimpleIoUTracker:
         return [tid for tid in assigned if tid is not None]
 
 
+
+def _is_valid_shl_bm(path: Path) -> bool:
+    import struct
+    if not path.is_file() or path.stat().st_size < 4200:
+        return False
+    try:
+        with path.open("rb") as f:
+            f.seek(4128)
+            hdr = struct.unpack("<6I", f.read(24))
+            if hdr[0] != 2 or hdr[1] == 0 or hdr[4] == 0 or hdr[5] == 0:
+                return False
+            f.seek(hdr[4] * 4096)
+            return f.read(4) == b"\x0a\x00\x00\x00"
+    except OSError:
+        return False
+
+
+def _ensure_compiled_bm(bm_file: Path) -> Path:
+    import logging
+    import os
+    import subprocess
+
+    if _is_valid_shl_bm(bm_file):
+        return bm_file
+
+    jit_bin = bm_file.parent / "hhb_jit"
+    params_file = bm_file.parent / "model.params"
+    if not (jit_bin.is_file() and params_file.is_file()):
+        return bm_file
+
+    log = logging.getLogger("industrial_vision")
+    log.info("Компиляция NPU-графа на устройстве: %s", bm_file)
+    try:
+        os.chmod(jit_bin, 0o755)
+    except OSError:
+        pass
+
+    shl_out = bm_file.parent / "shl.hhb.bm"
+    if shl_out.exists():
+        shl_out.unlink()
+
+    subprocess.run([str(jit_bin), "model.params"], cwd=str(bm_file.parent), check=True)
+    if not _is_valid_shl_bm(shl_out):
+        raise RuntimeError(f"hhb_jit не создал валидный shl.hhb.bm в {bm_file.parent}")
+
+    shl_out.replace(bm_file)
+    log.info("NPU-граф успешно скомпилирован: %s (%d байт)", bm_file, bm_file.stat().st_size)
+    return bm_file
+
+
 class NPUYoloRunner:
     def __init__(self, bm_path: str, confidence: float = 0.25, iou: float = 0.45):
         lib_path = find_npu_library()
         if lib_path is None:
             raise FileNotFoundError("Не найдена NPU-библиотека libyolov8n.so")
 
-        bm_file = Path(bm_path)
+        bm_file = _ensure_compiled_bm(Path(bm_path))
         if not bm_file.is_file():
             raise FileNotFoundError(f"NPU-модель не найдена: {bm_file}")
 
