@@ -105,8 +105,7 @@ def patch_yolo11_for_npu(root: nn.Module) -> int:
 
             def fwd_attn(self, x):
                 v = self.v_conv(x)
-                pool = torch.nn.functional.adaptive_avg_pool2d(v, 1)
-                return self.proj(pool + self.pe(v))
+                return self.proj(v + self.pe(v))
 
             m.forward = fwd_attn.__get__(m, m.__class__)
             count += 1
